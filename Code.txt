@@ -1,0 +1,368 @@
+/**
+ * PKKS Kab. Mojokerto 2026 - Web App Apps Script
+ * - doGet   : menampilkan aplikasi (file HTML bernama "Index")
+ * - api     : dipanggil aplikasi lewat google.script.run (upload, simpan, muat)
+ * - Upload berkas -> Google Drive; isian -> Google Spreadsheet + cadangan JSON di Drive
+ */
+const FOLDER_ID = '1pDgjonLK2qM996sC7WlI0LfYw8AtZSlx';
+const SS_ID     = '1C3ykv7h4O3BSdPcZYn73kM6ZLB4iSHeKZrjspSz5E_M';
+const TOKEN     = 'pkks2026-ganti-token'; // hanya dipakai bila Index.html dibuka sebagai file mandiri (doPost)
+const TZ        = 'Asia/Jakarta';
+const MAKS_SUB  = 2; // maksimal berkas per sub-indikator
+
+/* Jalankan sekali dari editor (pilih fungsi setup, klik Run) untuk memberi izin akses. */
+function setup() {
+  const f = DriveApp.getFolderById(FOLDER_ID);
+  const s = SpreadsheetApp.openById(SS_ID);
+  Logger.log('OK. Folder: ' + f.getName() + ' | Spreadsheet: ' + s.getName());
+}
+
+function doGet() {
+  return HtmlService.createHtmlOutputFromFile('Index')
+    .setTitle('PKKS Kabupaten Mojokerto 2026');
+}
+
+/* Dipanggil dari halaman lewat google.script.run.api(jsonString) */
+function api(s) {
+  try {
+    return JSON.stringify(dispatch(JSON.parse(s)));
+  } catch (x) {
+    return JSON.stringify({ ok: false, err: String(x && x.message || x) });
+  }
+}
+
+function dispatch(p) {
+  if (p.a === 'up') return upload(p);
+  if (p.a === 'sync') return sync(p);
+  if (p.a === 'load') return load(p);
+  if (p.a === 'get') return get(p);
+  if (p.a === 'list') return list(p);
+  if (p.a === 'del') return del(p);
+  if (p.a === 'zip') return zip(p);
+  return { ok: false, err: 'Aksi tidak dikenal' };
+}
+
+function doPost(e) {
+  try {
+    const p = JSON.parse(e.postData.contents);
+    if (p.tk !== TOKEN) return out({ ok: false, err: 'Token tidak cocok' });
+    return out(dispatch(p));
+  } catch (x) {
+    return out({ ok: false, err: String(x && x.message || x) });
+  }
+}
+
+function out(o) {
+  return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
+}
+
+const safe = s => String(s || '').replace(/[\\\/:*?"<>|\r\n\t]+/g, '_').trim().substring(0, 120) || '_';
+const now = () => Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm:ss');
+
+/* Folder satuan pendidikan: ROOT / NPSN_NamaSekolah */
+function schoolFolder(npsn, nama, noCreate) {
+  const pre = String(npsn || '').replace(/\D/g, '');
+  if (!pre) throw new Error('NPSN kosong');
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const root = DriveApp.getFolderById(FOLDER_ID);
+    const it = root.searchFolders("title contains '" + pre + "_' and trashed = false");
+    while (it.hasNext()) {
+      const f = it.next();
+      if (f.getName().indexOf(pre + '_') === 0) return f;
+    }
+    return noCreate ? null : root.createFolder(pre + '_' + safe(nama || 'Tanpa_Nama'));
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function subFolder(parent, parts) {
+  let cur = parent;
+  parts.forEach(n => {
+    if (!n) return;
+    const it = cur.getFoldersByName(n);
+    cur = it.hasNext() ? it.next() : cur.createFolder(n);
+  });
+  return cur;
+}
+
+/* Upload satu berkas (isi dikirim base64) */
+function upload(p) {
+  const sf = schoolFolder(p.npsn, p.sekolah);
+  const parts = [safe(p.k || 'Umum')].concat(p.sub ? [safe(p.sub)] : [], String(p.path || '').split('/').filter(Boolean).map(safe));
+  const dir = subFolder(sf, parts);
+  const name = safe(p.name);
+  const kunci = LockService.getScriptLock();
+  kunci.waitLock(30000);
+  let file;
+  try {
+  if (p.sub && jumlahBerkas(subFolder(sf, parts.slice(0, 2)), dir.getId(), name) >= MAKS_SUB) {
+    return { ok: false, err: 'Sub-indikator ini sudah berisi ' + MAKS_SUB + ' berkas. Hapus salah satu dulu.' };
+  }
+  const old = dir.getFilesByName(name);
+  while (old.hasNext()) old.next().setTrashed(true); // berkas lama (nama sama) dipindah ke Sampah Drive
+  const blob = Utilities.newBlob(Utilities.base64Decode(p.data || ''), p.mime || 'application/octet-stream', name);
+  file = dir.createFile(blob);
+  } finally {
+    kunci.releaseLock();
+  }
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    sheet('Berkas', ['Waktu', 'NPSN', 'Satuan Pendidikan', 'Indikator', 'Subfolder', 'Nama Berkas', 'Ukuran (byte)', 'Link', 'Sub-indikator'], 2)
+      .appendRow([now(), String(p.npsn), p.sekolah || '', p.k || 'Umum', p.path || '', name, file.getSize(), file.getUrl(), p.sub || '']);
+  } finally {
+    lock.releaseLock();
+  }
+  // Langsung catat di data JSON agar berkas tidak hilang dari website
+  const id = file.getId();
+  const v = editUp(sf, p.npsn, up => up
+    .filter(u => !([u.k || '', u.j == null ? -1 : u.j, u.p, u.n].join('|') === [p.k || '', p.j == null ? -1 : p.j, p.path || '', p.name].join('|')))
+    .concat([{ id: id, t: new Date().toISOString(), k: p.k || '', j: p.j == null ? -1 : p.j, p: p.path || '', n: p.name, s: file.getSize(), l: file.getUrl() }]));
+  return { ok: true, id: id, link: file.getUrl(), ver: v.ver, prev: v.prev };
+}
+
+/* Hitung berkas di folder sub-indikator, tidak termasuk berkas yang akan diganti */
+function jumlahBerkas(folder, idTujuan, nama) {
+  let n = 0;
+  const fs = folder.getFiles();
+  while (fs.hasNext()) {
+    const f = fs.next();
+    if (!f.isTrashed() && !(folder.getId() === idTujuan && f.getName() === nama)) n++;
+  }
+  const ds = folder.getFolders();
+  while (ds.hasNext()) n += jumlahBerkas(ds.next(), idTujuan, nama);
+  return n;
+}
+
+/* Ubah daftar berkas (up) di data JSON sekolah. Bila JSON belum ada, tidak melakukan apa-apa. */
+function editUp(sf, npsn, fn) {
+  npsn = String(npsn || '').replace(/\D/g, '');
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const it = sf.getFilesByName('PKKS_data_' + npsn + '.json');
+    if (!it.hasNext()) return { ver: 0, prev: 0 };
+    const file = it.next();
+    const S = JSON.parse(file.getBlob().getDataAsString('UTF-8'));
+    const prev = S._ver || 0;
+    const baru = fn(S.up || []);
+    if (JSON.stringify(baru) === JSON.stringify(S.up || [])) return { ver: prev, prev: prev };
+    S.up = baru;
+    S._ver = prev + 1;
+    S._t = now();
+    file.setContent(JSON.stringify(S));
+    CacheService.getScriptCache().put('v' + npsn, String(S._ver), 21600);
+    return { ver: S._ver, prev: prev };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/* Baca isi folder sekolah di Drive: Indikator / [NN_Sub-indikator] / subfolder / berkas */
+function scan(sf) {
+  const hasil = [];
+  const walk = (dir, k, j, path) => {
+    const fs = dir.getFiles();
+    while (fs.hasNext()) {
+      const f = fs.next();
+      if (f.isTrashed()) continue;
+      hasil.push({ id: f.getId(), t: f.getDateCreated().toISOString(), k: k, j: j, p: path.join('/'), n: f.getName(), s: f.getSize(), l: f.getUrl() });
+    }
+    const ds = dir.getFolders();
+    while (ds.hasNext()) {
+      const d = ds.next();
+      const m = k && j < 0 && !path.length && d.getName().match(/^(\d{2,})_/);
+      if (m) walk(d, k, Number(m[1]) - 1, path);
+      else walk(d, k, j, path.concat(d.getName()));
+    }
+  };
+  const top = sf.getFolders();
+  while (top.hasNext()) {
+    const d = top.next();
+    walk(d, d.getName() === 'Umum' ? '' : d.getName(), -1, []);
+  }
+  return hasil;
+}
+
+/* Daftar berkas sesuai isi Drive (sekaligus memulihkan berkas yang hilang dari website) */
+function list(p) {
+  const sf = schoolFolder(p.npsn, '', true);
+  if (!sf) return { ok: true, found: false };
+  const up = scan(sf);
+  const urut = a => a.slice().sort((x, y) => String(x.id).localeCompare(String(y.id)));
+  const v = editUp(sf, p.npsn, lama => JSON.stringify(urut(lama).map(u => u.id)) === JSON.stringify(urut(up).map(u => u.id)) ? lama : up);
+  return { ok: true, found: true, up: up, ver: v.ver, prev: v.prev };
+}
+
+/* Unduh semua berkas satu indikator sebagai ZIP (maks. 30 MB) */
+function zip(p) {
+  const sf = schoolFolder(p.npsn, '', true);
+  const files = sf ? scan(sf).filter(u => u.k === String(p.k || '')) : [];
+  if (!files.length) return { ok: false, err: 'Belum ada berkas' };
+  if (files.reduce((a, u) => a + u.s, 0) > 30 * 1048576) return { ok: false, err: 'Total berkas lebih dari 30 MB, unduh satu per satu' };
+  const dipakai = {};
+  const blobs = files.map(u => {
+    const sub = u.j >= 0 ? 'Sub_' + (u.j + 1) + '/' : '';
+    let nama = sub + (u.p ? u.p + '/' : '') + u.n;
+    if (dipakai[nama]) nama = sub + u.id.slice(0, 6) + '_' + u.n;
+    dipakai[nama] = true;
+    return DriveApp.getFileById(u.id).getBlob().setName(nama);
+  });
+  const name = safe((p.k || 'Umum') + '_' + p.npsn) + '.zip';
+  return { ok: true, name: name, data: Utilities.base64Encode(Utilities.zip(blobs, name).getBytes()) };
+}
+
+/* Hapus berkas (dipindah ke Sampah Drive). Hanya berkas di dalam folder sekolah tersebut. */
+function del(p) {
+  const sf = schoolFolder(p.npsn, '', true);
+  if (!sf || !p.id) return { ok: false, err: 'Berkas tidak ditemukan' };
+  const file = DriveApp.getFileById(p.id);
+  let level = [file], dalam = false;
+  for (let i = 0; i < 25 && level.length && !dalam; i++) {
+    const atas = [];
+    level.forEach(x => {
+      const ps = x.getParents();
+      while (ps.hasNext()) {
+        const f = ps.next();
+        if (f.getId() === sf.getId()) dalam = true;
+        atas.push(f);
+      }
+    });
+    level = atas;
+  }
+  if (!dalam || file.getName() === 'PKKS_data_' + String(p.npsn).replace(/\D/g, '') + '.json') return { ok: false, err: 'Berkas tidak boleh dihapus' };
+  file.setTrashed(true);
+  const v = editUp(sf, p.npsn, up => up.filter(u => u.id !== p.id && String(u.l || '').indexOf(p.id) < 0));
+  return { ok: true, ver: v.ver, prev: v.prev };
+}
+
+/* Simpan isian. Penggabungan per peran agar data operator dan Penilai tidak saling menimpa:
+   - Operator (O): menulis semua bagian kecuali koreksi/penilaian Penilai (d.as)
+   - Penilai  (P): menulis hanya bagian Penilai (d.as); bagian operator dipertahankan dari Drive */
+function sync(p) {
+  const npsn = String(p.npsn || '').replace(/\D/g, '');
+  const sf = schoolFolder(p.npsn, p.sekolah);
+  const fn = 'PKKS_data_' + npsn + '.json';
+  const role = p.role === 'P' ? 'P' : 'O';
+  const i = p.id || {};
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const ex = sf.getFilesByName(fn);
+    const file = ex.hasNext() ? ex.next() : null;
+    let S = null;
+    if (file) { try { S = JSON.parse(file.getBlob().getDataAsString('UTF-8')); } catch (x) { S = null; } }
+    const ver = S ? (S._ver || 0) : 0;
+    // Klien yang belum pernah memuat data tersimpan tidak boleh menimpa begitu saja
+    if (S && !(p.base > 0) && !p.force) return { ok: false, first: true, ver: ver, by: S._by || '', t: S._t || '' };
+
+    const inn = JSON.parse(p.json || '{}');
+    let out;
+    if (!S) {
+      out = inn;
+    } else if (role === 'P') {
+      out = Object.assign({}, S);
+      out.as = inn.as || {};
+    } else {
+      out = inn;
+      const a = Object.assign({}, S.as || {});
+      ['np', 'nama', 'nip', 'nama2', 'nip2', 'nama3', 'nip3'].forEach(k => {
+        if (inn.as && inn.as[k] !== undefined) a[k] = inn.as[k];
+      });
+      out.as = a;
+    }
+    out.up = (S && S.up) ? S.up : (inn.up || []); // daftar berkas diatur server (upload/hapus)
+    out._ver = ver + 1;
+    out._by = role === 'P' ? 'Penilai' : 'Operator';
+    out._t = now();
+    const txt = JSON.stringify(out);
+    if (file) file.setContent(txt); else sf.createFile(fn, txt, MimeType.PLAIN_TEXT);
+    CacheService.getScriptCache().put('v' + npsn, String(out._ver), 21600);
+
+    const sd = sheet('Data', ['Waktu Sinkron', 'Jenjang', 'NPSN', 'Satuan Pendidikan', 'Alamat', 'Kecamatan',
+      'Kepala Sekolah', 'NIP Kepala Sekolah', 'WA Kepala Sekolah', 'Operator', 'WA Operator', 'Tahun',
+      'Penilai', 'Indikator Terisi', 'Total Indikator', 'Jumlah Berkas', 'Terakhir Disimpan (aplikasi)',
+      'Disimpan Oleh', 'Pengiriman ke', 'Link Folder Drive'], 3);
+    upsert(sd, 3, p.npsn, [now(), i.j || '', String(p.npsn), i.nama || '', i.alamat || '', i.kec || '',
+      i.kep || '', i.nipk || '', i.wak || '', i.op || '', i.wao || '', i.th || '',
+      p.pen || '', p.terisi || 0, p.total || 0, out.up.length, p.ts || '', p.tsm || '', p.kirim || 0, sf.getUrl()]);
+
+    const ring = p.ring || [];
+    if (role === 'P') {
+      // Nilai resmi: hanya ditulis oleh Penilai
+      const head = ['Waktu Sinkron', 'NPSN', 'Satuan Pendidikan', 'Nilai Akhir', 'Predikat'];
+      const row = [now(), String(p.npsn), i.nama || '', p.akhir, p.pred === '-' ? '' : p.pred];
+      ring.forEach(r => { head.push(r[0] + ' Status', r[0] + ' Bukti', r[0] + ' Nilai'); row.push(r[2], r[3], r[4]); });
+      upsert(sheet('Nilai', head, 2), 2, p.npsn, row);
+    } else {
+      // Isian operator (nilai bersifat sementara, belum diverifikasi Penilai)
+      const head = ['Waktu Sinkron', 'NPSN', 'Satuan Pendidikan', 'Indikator Terisi', 'Total Indikator'];
+      const row = [now(), String(p.npsn), i.nama || '', p.terisi || 0, p.total || 0];
+      ring.forEach(r => { head.push(r[0] + ' Status', r[0] + ' Bukti', r[0] + ' Nilai Sementara'); row.push(r[2], r[3], r[4]); });
+      upsert(sheet('Isian Operator', head, 2), 2, p.npsn, row);
+    }
+    const res = { ok: true, ver: out._ver, folder: sf.getUrl() };
+    if (S && p.base > 0 && p.base !== ver) res.json = txt; // ada perubahan pengguna lain: kirim data gabungan
+    return res;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/* Ambil data terbaru (untuk sinkron antar perangkat/pengguna). since = versi yang sudah dimiliki klien */
+function get(p) {
+  const npsn = String(p.npsn || '').replace(/\D/g, '');
+  if (!npsn) return { ok: false, err: 'NPSN kosong' };
+  if (p.since > 0) {
+    const cv = CacheService.getScriptCache().get('v' + npsn);
+    if (cv && Number(cv) === Number(p.since)) return { ok: true, found: true, same: true, ver: Number(cv) };
+  }
+  const sf = schoolFolder(npsn, '', true);
+  const it = sf ? sf.getFilesByName('PKKS_data_' + npsn + '.json') : null;
+  if (!it || !it.hasNext()) return { ok: true, found: false };
+  const txt = it.next().getBlob().getDataAsString('UTF-8');
+  let v = 0, by = '', t = '';
+  try { const o = JSON.parse(txt); v = o._ver || 0; by = o._by || ''; t = o._t || ''; } catch (x) {}
+  CacheService.getScriptCache().put('v' + npsn, String(v), 21600);
+  if (p.since > 0 && Number(p.since) === v) return { ok: true, found: true, same: true, ver: v };
+  return { ok: true, found: true, ver: v, by: by, t: t, json: txt };
+}
+
+/* Muat cadangan isian sekolah dari Drive (berdasarkan NPSN) */
+function load(p) {
+  const sf = schoolFolder(p.npsn, '', true);
+  const fn = 'PKKS_data_' + String(p.npsn).replace(/\D/g, '') + '.json';
+  const it = sf ? sf.getFilesByName(fn) : null;
+  if (!it || !it.hasNext()) return { ok: false, err: 'Data untuk NPSN ' + p.npsn + ' belum ada di Drive' };
+  return { ok: true, json: it.next().getBlob().getDataAsString('UTF-8') };
+}
+
+/* Ambil/buat sheet; kolom teks = nomor kolom yang diformat teks (NPSN) */
+function sheet(name, head, textCol) {
+  const ss = SpreadsheetApp.openById(SS_ID);
+  let sh = ss.getSheetByName(name);
+  if (!sh) sh = ss.insertSheet(name);
+  if (sh.getLastRow() === 0) {
+    if (textCol) sh.getRange(1, textCol, sh.getMaxRows(), 1).setNumberFormat('@');
+    sh.getRange(1, 1, 1, head.length).setValues([head]).setFontWeight('bold');
+    sh.setFrozenRows(1);
+  }
+  return sh;
+}
+
+function upsert(sh, col, key, row) {
+  const n = sh.getLastRow();
+  let r = 0;
+  if (n > 1) {
+    const v = sh.getRange(2, col, n - 1, 1).getValues();
+    for (let k = 0; k < v.length; k++) {
+      if (String(v[k][0]) === String(key)) { r = k + 2; break; }
+    }
+  }
+  if (!r) r = n + 1;
+  sh.getRange(r, 1, 1, row.length).setValues([row]);
+}
